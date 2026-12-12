@@ -217,8 +217,8 @@ ok "$(apm --version 2>/dev/null | head -n1)"
 # lockfile stays: it records which files apm deployed, and apm install updates
 # it.
 manifest_current() {
-    grep -Eq "^[[:space:]]*-[[:space:]]*$GH_OWNER/agent-packages/user#" "$1" &&
-        grep -Eq '^[^#]*deploy_host_residual\.py.*--apply' "$1"
+    grep -Eq "^[[:space:]]*-[[:space:]]*[\"']?$GH_OWNER/agent-packages/user#" "$1" &&
+        grep -Eq '^[^#]*deploy_host_residual\.py[^#]*--apply' "$1"
 }
 
 step "Global apm manifest"
