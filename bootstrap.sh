@@ -9,14 +9,20 @@
 # What it does, in order:
 #   1. Xcode Command Line Tools, Homebrew, gh
 #   2. gh auth login (interactive, once) + gh as git's credential helper
-#   3. clone (or pull) the fleet repos into $SRC_DIR
+#   3. clone the fleet repos into $SRC_DIR, or pull them; a dotfiles or
+#      agent-packages checkout on another branch goes back to the default one
 #   4. herdr (self-updating, so installed here rather than by dotfiles)
-#   5. dotfiles/install.sh    layer 3: terminal tools + stowed config
-#   6. apm + ~/.apm/apm.yml    layer 2: agent primitives via agent-packages
-#   7. dotfiles/sync.sh        compile + audit, same path the daily job takes
+#   5. dotfiles/install.sh    layer 3: terminal tools + stowed config, and
+#                             apm and PyYAML at the versions dotfiles pins
+#   6. Claude Code             native installer, into ~/.local/bin
+#   7. ~/.apm/apm.yml          layer 2: agent primitives via agent-packages
+#   8. dotfiles/sync.sh        compile + audit, same path the daily job takes
+#
+# On a Mac that was set up before, see "Setting up a Mac that was used before"
+# in the dotfiles README for what this cannot fix.
 #
 # This lives OUTSIDE dotfiles on purpose: dotfiles must never write the agent
-# layer (~/.apm, ~/.claude), and step 6 does. It stays public so a machine
+# layer (~/.apm, ~/.claude), and steps 6 and 7 do. It stays public so a machine
 # with no credentials can curl it; it contains no secrets, only repo names.
 #
 # Environment overrides:
@@ -88,6 +94,13 @@ if gh auth status >/dev/null 2>&1; then
     ok "gh authenticated"
 else
     act "gh auth login"
+    if [ -n "${SSH_CONNECTION:-}" ]; then
+        # gh would open the browser on this Mac's own screen, which nobody at
+        # the other end of SSH sees. `true` stands in for the browser; gh still
+        # prints the code and waits for it.
+        warn "running over SSH: press Enter at gh's prompt, then enter its one-time code at https://github.com/login/device in a browser on any device"
+        export GH_BROWSER=true
+    fi
     gh auth login --hostname github.com --git-protocol https --web
 fi
 # Needed for the clones below on a first run, before dotfiles' gitconfig (which
@@ -103,11 +116,33 @@ fi
 
 # --------------------------------------------------------------------- repos
 
+# Put the checkout of core repo $1 on origin's default branch. This script runs
+# the code in these repos, and a checkout left on an old branch fails the sync
+# and the global apm install. Its commits stay on their branch. Uncommitted
+# changes stop the run, since only their author knows if they matter.
+use_default_branch() {
+    local dest="$SRC_DIR/$1" current default
+    git -C "$dest" fetch --quiet origin || warn "$1: fetch failed"
+    git -C "$dest" remote set-head origin --auto >/dev/null 2>&1 || true
+    default=$(git -C "$dest" symbolic-ref --short -q refs/remotes/origin/HEAD) || default=origin/main
+    default=${default#origin/}
+    current=$(git -C "$dest" symbolic-ref --short -q HEAD) ||
+        current="detached HEAD $(git -C "$dest" rev-parse --short HEAD)"
+    [ "$current" != "$default" ] || return 0
+    if [ -n "$(git -C "$dest" status --porcelain --untracked-files=no)" ]; then
+        die "$1 is on $current, not $default, and has uncommitted changes. See them: git -C $dest diff HEAD. Commit or discard them, then re-run."
+    fi
+    git -C "$dest" switch --quiet "$default" ||
+        die "$1 is on $current and could not switch to $default (above). Fix $dest, then re-run."
+    act "$1: switched from $current to $default"
+}
+
 step "Repos -> $SRC_DIR"
 mkdir -p "$SRC_DIR"
 for r in $REPOS; do
     dest="$SRC_DIR/$r"
     if [ -d "$dest/.git" ]; then
+        case " $CORE_REPOS " in *" $r "*) use_default_branch "$r" ;; esac
         if git -C "$dest" pull --ff-only --quiet; then ok "$r (pulled)"; else warn "$r: pull failed, using what is checked out"; fi
     else
         act "clone $GH_OWNER/$r"
@@ -144,16 +179,54 @@ for pkg in zsh herdr hunk lazygit glow wezterm; do
 done
 ok "checked"
 
+# install.sh puts apm on the fleet's version (dotfiles/apm-version) with apm's
+# own installer, which refuses to run while Homebrew has an apm. Earlier
+# versions of this script installed that one.
+if brew list --formula apm >/dev/null 2>&1; then
+    step "Homebrew apm"
+    act "brew uninstall apm (dotfiles installs the pinned version)"
+    brew uninstall apm || warn "brew uninstall apm failed (above); the apm version pin cannot move until it is gone"
+fi
+
 step "dotfiles install.sh $PROFILE"
 "$DOTFILES/install.sh" "$PROFILE" || warn "install.sh reported problems (above); continuing"
 
 # ------------------------------------------------------ layer 2: agent prims
 
+# The native installer's copy, which updates itself. Checked by path, because
+# an old npm copy elsewhere on PATH also answers to `claude`.
+step "Claude Code"
+CLAUDE_BIN="$HOME/.local/bin/claude"
+if [ -x "$CLAUDE_BIN" ]; then
+    ok "claude $("$CLAUDE_BIN" --version 2>/dev/null | awk '{print $1}')"
+else
+    act "installing Claude Code"
+    curl -fsSL https://claude.ai/install.sh | bash || warn "Claude Code install failed (above)"
+fi
+while IFS= read -r other; do
+    [ -n "$other" ] && [ "$other" != "$CLAUDE_BIN" ] || continue
+    warn "another Claude Code at $other can run instead. If npm installed it: npm uninstall -g @anthropic-ai/claude-code (sudo if root owns it)"
+done <<<"$(type -aP claude | sort -u)"
+
 step "apm"
-if brew list --formula apm >/dev/null 2>&1; then ok "apm $(apm --version 2>/dev/null | head -n1)"; else act "brew install apm"; brew install apm; fi
+command -v apm >/dev/null 2>&1 || die "apm is missing: install.sh did not install it. Run: sh $DOTFILES/scripts/apm-pin.sh, then re-run."
+ok "$(apm --version 2>/dev/null | head -n1)"
+
+# A manifest from an earlier setup can install agent-packages from a local
+# folder, or only dry-run the residual deploy. Move one like that aside. The
+# lockfile stays: it records which files apm deployed, and apm install updates
+# it.
+manifest_current() {
+    grep -Eq "^[[:space:]]*-[[:space:]]*[\"']?$GH_OWNER/agent-packages/user#" "$1" &&
+        grep -Eq '^[^#]*deploy_host_residual\.py[^#]*--apply' "$1"
+}
 
 step "Global apm manifest"
 mkdir -p "$HOME/.apm"
+if [ -f "$HOME/.apm/apm.yml" ] && ! manifest_current "$HOME/.apm/apm.yml"; then
+    mv "$HOME/.apm/apm.yml" "$HOME/.apm/apm.yml.pre-bootstrap-$STAMP"
+    act "moved an old ~/.apm/apm.yml -> apm.yml.pre-bootstrap-$STAMP"
+fi
 if [ -f "$HOME/.apm/apm.yml" ]; then
     ok "~/.apm/apm.yml (left alone)"
 else
@@ -175,23 +248,14 @@ EOF
     act "seeded sync.local.sh"
 fi
 
-# deploy_host_residual.py (the manifest's post-install hook) needs PyYAML to
-# sync Codex MCP servers, and brew's python has none. --user keeps it out of
-# the brew-managed site-packages.
-if python3 -c 'import yaml' 2>/dev/null; then
-    ok "PyYAML"
-else
-    act "pip install --user pyyaml"
-    python3 -m pip install --quiet --user --break-system-packages pyyaml
-fi
-
 step "apm install --global"
 # apm >= 0.31 skips lifecycle scripts until the manifest is trusted, and the
 # trust is pinned to the manifest's hash. This manifest is our own template,
 # so trusting it here is what makes post-install (the residual deploy) run.
 # Edit ~/.apm/apm.yml later and apm will ask for trust again.
 (cd "$HOME/.apm" && apm lifecycle trust >/dev/null)
-(cd "$HOME/.apm" && apm install --global) || warn "apm install --global failed (above)"
+(cd "$HOME/.apm" && apm install --global) ||
+    warn "apm install --global failed (above). On a Mac that was set up before, see 'Setting up a Mac that was used before' in $DOTFILES/README.md"
 
 if [ "${SKIP_SYNC:-0}" != 1 ]; then
     step "dotfiles sync.sh (compile + audit)"
