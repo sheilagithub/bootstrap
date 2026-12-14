@@ -77,18 +77,9 @@ if [ "$NONADMIN" = 1 ]; then
     step "Admin steps (Standard account $ME)"
     [ "$(uname -m)" = arm64 ] || die "a Standard account is supported on Apple Silicon only. Run this from an admin account."
     case "$ME" in *[!A-Za-z0-9._-]*) die "unexpected account name '$ME'." ;; esac
-    if [ -z "${ADMIN:-}" ]; then
-        admins=$(dscl . -read /Groups/admin GroupMembership 2>/dev/null |
-            cut -d: -f2- | tr ' ' '\n' | grep -vx -e root -e '' || true)
-        [ "$(printf '%s\n' "$admins" | grep -c .)" = 1 ] ||
-            die "cannot tell which admin account to use (admin group: $(printf '%s' "$admins" | tr '\n' ' ')). Re-run with ADMIN=<admin short name>."
-        ADMIN=$admins
-    fi
-    in_group "$ADMIN" admin 2>/dev/null || die "'$ADMIN' is not an admin account. Re-run with ADMIN=<admin short name>."
-
     todo=""
     xcode-select -p >/dev/null 2>&1 || todo="$todo command-line-tools"
-    if [ ! -d /opt/homebrew ] || [ -n "$(find /opt/homebrew -maxdepth 2 ! -user "$ME" -print -quit 2>/dev/null)" ]; then
+    if [ ! -d /opt/homebrew ] || [ -n "$(find /opt/homebrew ! -user "$ME" -print -quit 2>/dev/null)" ]; then
         todo="$todo homebrew-prefix"
     fi
     in_group "$ME" _developer || { todo="$todo developer-group"; RELOGIN=1; }
@@ -97,6 +88,14 @@ if [ "$NONADMIN" = 1 ]; then
         ok "nothing needs the admin account"
     else
         act "needs root:$todo"
+        if [ -z "${ADMIN:-}" ]; then
+            admins=$(dscl . -read /Groups/admin GroupMembership 2>/dev/null |
+                cut -d: -f2- | tr ' ' '\n' | grep -vx -e root -e '' || true)
+            [ "$(printf '%s\n' "$admins" | grep -c .)" = 1 ] ||
+                die "cannot tell which admin account to use (admin group: $(printf '%s' "$admins" | tr '\n' ' ')). Re-run with ADMIN=<admin short name>."
+            ADMIN=$admins
+        fi
+        in_group "$ADMIN" admin 2>/dev/null || die "'$ADMIN' is not an admin account. Re-run with ADMIN=<admin short name>."
         admin_script=$(mktemp /tmp/bootstrap-admin.XXXXXX)
         # Runs as root. $1 is the Standard account.
         cat > "$admin_script" <<'EOF'
@@ -120,9 +119,13 @@ fi
 if [ ! -d /opt/homebrew ]; then
     echo "   -- /opt/homebrew, owned by $u"
     install -d -o "$u" -g "$g" -m 0755 /opt/homebrew
-elif [ -n "$(find /opt/homebrew -maxdepth 2 ! -user "$u" -print -quit)" ]; then
+elif [ -n "$(find /opt/homebrew ! -user "$u" -print -quit)" ]; then
     echo "   -- /opt/homebrew handed to $u"
     chown -R "$u:$g" /opt/homebrew
+    # An admin's install can be group-writable. Group staff holds every
+    # account, so take that away, as Homebrew's installer does for a Standard
+    # owner.
+    chmod -R go-w /opt/homebrew
 fi
 if ! dseditgroup -o checkmember -m "$u" _developer >/dev/null 2>&1; then
     echo "   -- $u joins _developer"
@@ -140,7 +143,10 @@ EOF
 
     # For this run and for install.sh's casks. ~/.zprofile gets it below.
     export HOMEBREW_NO_SUDO=1
-    export HOMEBREW_CASK_OPTS=${HOMEBREW_CASK_OPTS:-"--appdir=$HOME/Applications"}
+    case " ${HOMEBREW_CASK_OPTS:-} " in
+        *" --appdir="*) ;;
+        *) export HOMEBREW_CASK_OPTS="${HOMEBREW_CASK_OPTS:+$HOMEBREW_CASK_OPTS }--appdir=$HOME/Applications" ;;
+    esac
     mkdir -p "$HOME/Applications"
 fi
 
@@ -178,10 +184,11 @@ else
     act "added brew shellenv to ~/.zprofile"
 fi
 if [ "$NONADMIN" = 1 ]; then
-    if grep -qs 'HOMEBREW_CASK_OPTS' "$HOME/.zprofile"; then
-        ok "HOMEBREW_CASK_OPTS is set in ~/.zprofile"
+    if grep -qs 'HOMEBREW_CASK_OPTS.*--appdir=' "$HOME/.zprofile"; then
+        ok "HOMEBREW_CASK_OPTS sets --appdir in ~/.zprofile"
     else
-        printf '%s\n' "export HOMEBREW_CASK_OPTS=\"--appdir=\$HOME/Applications\"" >> "$HOME/.zprofile"
+        # Appended, so it keeps any options an earlier line set.
+        printf '%s\n' "export HOMEBREW_CASK_OPTS=\"\${HOMEBREW_CASK_OPTS:+\$HOMEBREW_CASK_OPTS }--appdir=\$HOME/Applications\"" >> "$HOME/.zprofile"
         act "added HOMEBREW_CASK_OPTS to ~/.zprofile: casks install apps into ~/Applications"
     fi
 fi
