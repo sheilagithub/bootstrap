@@ -19,7 +19,7 @@
 #   8. dotfiles/sync.sh        compile + audit, same path the daily job takes
 #
 # Run from a Standard (non-admin) account, it first does the few steps that
-# need root in one block, with an admin account's password, and then runs the
+# need root in one block, after the macOS administrator dialog, and runs the
 # rest as the Standard account. Apple Silicon only. See "Standard account"
 # below.
 #
@@ -35,7 +35,7 @@
 #   PROFILE=desktop          dotfiles profile (desktop | server)
 #   EXTRA_REPOS="a b"        more sheilagithub repos to clone alongside
 #   SKIP_SYNC=1              stop after the global apm install
-#   ADMIN=<short name>       admin account for a Standard account's root steps
+#   ADMIN=<short name>       admin account a Standard account su's to over SSH
 #                            (default: the only admin account on the Mac)
 
 # Everything lives in main(), called on the last line, so a truncated download
@@ -62,7 +62,8 @@ die()  { printf '   \033[31mFAIL    %s\033[0m\n' "$1"; exit 1; }
 
 # A Standard account cannot use sudo. Installing the Command Line Tools and
 # creating /opt/homebrew need root once, so for such an account they run here,
-# in one block, as root through an admin account's password. Homebrew itself
+# in one block, as root, after the macOS administrator dialog (su over SSH,
+# where there is no screen for the dialog). Homebrew itself
 # then installs and runs as this account, which owns /opt/homebrew; Homebrew's
 # docs support that ("Running without sudo" in its Installation page). Apps
 # from casks go to ~/Applications, because /Applications is not writable.
@@ -88,15 +89,8 @@ if [ "$NONADMIN" = 1 ]; then
         ok "nothing needs the admin account"
     else
         act "needs root:$todo"
-        if [ -z "${ADMIN:-}" ]; then
-            admins=$(dscl . -read /Groups/admin GroupMembership 2>/dev/null |
-                cut -d: -f2- | tr ' ' '\n' | grep -vx -e root -e '' || true)
-            [ "$(printf '%s\n' "$admins" | grep -c .)" = 1 ] ||
-                die "cannot tell which admin account to use (admin group: $(printf '%s' "$admins" | tr '\n' ' ')). Re-run with ADMIN=<admin short name>."
-            ADMIN=$admins
-        fi
-        in_group "$ADMIN" admin 2>/dev/null || die "'$ADMIN' is not an admin account. Re-run with ADMIN=<admin short name>."
         admin_script=$(mktemp /tmp/bootstrap-admin.XXXXXX)
+        trap 'rm -f "$admin_script"' EXIT
         # Runs as root. $1 is the Standard account.
         cat > "$admin_script" <<'EOF'
 set -euo pipefail
@@ -132,12 +126,30 @@ if ! dseditgroup -o checkmember -m "$u" _developer >/dev/null 2>&1; then
     dseditgroup -o edit -a "$u" -t user _developer
 fi
 EOF
-        printf '   Type the password for %s twice: su asks first, then sudo.\n' "$ADMIN"
-        if ! (cd / && su "$ADMIN" -c "/usr/bin/sudo /bin/bash '$admin_script' '$ME'"); then
-            rm -f "$admin_script"
-            die "the admin steps failed (above). Fix the cause, then re-run."
+        if [ -z "${SSH_CONNECTION:-}" ]; then
+            # The dialog macOS installers show. Any admin's name and password
+            # work in it. osascript prints the block's output when it ends.
+            printf '   A macOS dialog asks for an administrator name and password.\n'
+            case "$todo" in *command-line-tools*)
+                printf '   The Command Line Tools take several minutes, with no output until they finish.\n' ;;
+            esac
+            run_admin_block() { osascript -e "do shell script \"/bin/bash '$admin_script' '$ME'\" with administrator privileges"; }
+        else
+            # Over SSH nobody sees a dialog: su to an admin account, then sudo.
+            if [ -z "${ADMIN:-}" ]; then
+                admins=$(dscl . -read /Groups/admin GroupMembership 2>/dev/null |
+                    cut -d: -f2- | tr ' ' '\n' | grep -vx -e root -e '' || true)
+                [ "$(printf '%s\n' "$admins" | grep -c .)" = 1 ] ||
+                    die "cannot tell which admin account to use (admin group: $(printf '%s' "$admins" | tr '\n' ' ')). Re-run with ADMIN=<admin short name>."
+                ADMIN=$admins
+            fi
+            in_group "$ADMIN" admin 2>/dev/null || die "'$ADMIN' is not an admin account. Re-run with ADMIN=<admin short name>."
+            printf '   Type the password for %s twice: su asks first, then sudo.\n' "$ADMIN"
+            run_admin_block() { (cd / && su "$ADMIN" -c "/usr/bin/sudo /bin/bash '$admin_script' '$ME'"); }
         fi
+        run_admin_block || die "the admin steps failed (above). Fix the cause, then re-run."
         rm -f "$admin_script"
+        trap - EXIT
         xcode-select -p >/dev/null 2>&1 || die "the Command Line Tools are still missing."
     fi
 
